@@ -55,6 +55,7 @@ export default function InvoiceForm({ vtype, pos = false }: { vtype: VType; pos?
   const [busy, setBusy] = useState(false);
   const [modal, setModal] = useState<null | { kind: 'item' | 'party' | 'pay' | 'history' | 'hold'; data?: any }>(null);
   const [savedPayment, setSavedPayment] = useState<any>(null);
+  const [heldList, setHeldList] = useState<any[]>([]);
 
   const itemRef = useRef<any>(null);
   const partyRef = useRef<any>(null);
@@ -101,9 +102,17 @@ export default function InvoiceForm({ vtype, pos = false }: { vtype: VType; pos?
     } catch (e: any) { toast(e.message, 'err'); }
   }, [vtype, parties, router, company]);
 
+  const loadHeld = useCallback(async () => {
+    if (!pos) return [];
+    const list = await api<any[]>(`/held-bills${qs({ vtype, is_pos: 1 })}`);
+    setHeldList(list);
+    return list;
+  }, [pos, vtype]);
+
   useEffect(() => {
     (async () => {
       const { pa } = await loadMasters();
+      if (pos) loadHeld().catch(() => {});
       if (urlId) await loadVoucher(Number(urlId), pa);
       else await resetNew(pa);
     })();
@@ -263,16 +272,26 @@ export default function InvoiceForm({ vtype, pos = false }: { vtype: VType; pos?
     return () => window.removeEventListener('keydown', k);
   });
 
-  // ---------- hold (POS) ----------
-  const holdKey = `held_${vtype}_${pos ? 'pos' : 'inv'}`;
-  const held = () => { try { return JSON.parse(localStorage.getItem(holdKey) || '[]'); } catch { return []; } };
-  const hold = () => {
-    if (!lines.length) { setModal({ kind: 'hold' }); return; }
-    const list = held();
-    list.push({ at: new Date().toISOString(), party, lines, mobile, total: totals.total });
-    localStorage.setItem(holdKey, JSON.stringify(list));
-    toast(`Bill on hold (${list.length} held)`, 'ok');
-    resetNew();
+  // ---------- hold (POS, stored on server) ----------
+  const hold = async () => {
+    if (!lines.length) {
+      try { await loadHeld(); } catch (e: any) { toast(e.message, 'err'); }
+      setModal({ kind: 'hold' });
+      return;
+    }
+    try {
+      await api('/held-bills', { method: 'POST', body: { vtype, is_pos: pos ? 1 : 0, party, lines, mobile, total: totals.total } });
+      const list = await loadHeld();
+      toast(`Bill on hold (${list.length} held)`, 'ok');
+      resetNew();
+    } catch (e: any) { toast(e.message, 'err'); }
+  };
+  const recall = async (h: any) => {
+    try {
+      await api(`/held-bills/${h.id}`, { method: 'DELETE' });
+      await loadHeld();
+      setParty(h.party); setLines(h.lines); setMobile(h.mobile || ''); setDirty(true); setModal(null);
+    } catch (e: any) { toast(e.message, 'err'); }
   };
 
   const partyCols = [
@@ -494,7 +513,7 @@ export default function InvoiceForm({ vtype, pos = false }: { vtype: VType; pos?
           <button className="cbtn" onClick={() => nav('last')}>&gt;&gt;|</button>
         </>}
         <button className="cbtn green" onClick={() => setModal({ kind: 'history' })}>History</button>
-        {pos && <button className="cbtn" onClick={hold}>{lines.length ? 'Hold' : `Recall (${typeof window !== 'undefined' ? held().length : 0})`}</button>}
+        {pos && <button className="cbtn" onClick={hold}>{lines.length ? 'Hold' : `Recall (${heldList.length})`}</button>}
         <button className="cbtn" onClick={() => resetNew()}>New</button>
         {pos && <div className="stat"><small>MRP Value</small><b>{fix2(totals.mrp)}</b></div>}
         {pos && <div className="stat"><small>Customer Benefit</small><b>{fix2(Math.max(0, totals.mrp - totals.total))}</b></div>}
@@ -521,15 +540,12 @@ export default function InvoiceForm({ vtype, pos = false }: { vtype: VType; pos?
       {modal?.kind === 'history' && <HistoryModal vtype={vtype} pos={pos} onClose={() => setModal(null)} onPick={(vid) => { setModal(null); loadVoucher(vid); }} />}
       {modal?.kind === 'hold' && (
         <Modal title="HELD BILLS" onClose={() => setModal(null)} white width={560}>
-          {held().length === 0 && <div className="empty">No bill on hold</div>}
-          {held().map((h: any, i: number) => (
-            <div key={i} style={{ display: 'flex', gap: 10, alignItems: 'center', padding: 6, borderBottom: '1px solid #eee' }}>
-              <b style={{ flex: 1 }}>{h.party?.name} · {h.lines.length} items · ₹{inr(h.total)}</b>
-              <small>{new Date(h.at).toLocaleTimeString('en-IN')}</small>
-              <button className="cbtn" onClick={() => {
-                const list = held(); list.splice(i, 1); localStorage.setItem(holdKey, JSON.stringify(list));
-                setParty(h.party); setLines(h.lines); setMobile(h.mobile || ''); setDirty(true); setModal(null);
-              }}>Recall</button>
+          {heldList.length === 0 && <div className="empty">No bill on hold</div>}
+          {heldList.map((h: any) => (
+            <div key={h.id} style={{ display: 'flex', gap: 10, alignItems: 'center', padding: 6, borderBottom: '1px solid #eee' }}>
+              <b style={{ flex: 1 }}>{h.party?.name || 'Walk-in'} · {h.lines.length} items · ₹{inr(h.total)}</b>
+              <small>{h.at ? new Date(h.at.replace(' ', 'T')).toLocaleTimeString('en-IN') : ''}</small>
+              <button className="cbtn" onClick={() => recall(h)}>Recall</button>
             </div>
           ))}
         </Modal>
